@@ -1,0 +1,213 @@
+import feedparser
+import re
+import html
+from flask import Flask, render_template_string, jsonify
+from datetime import datetime
+
+app = Flask(__name__)
+
+# HTML Template embedded so we don't need separate files
+HTML_TEMPLATE = '''
+<!DOCTYPE html>
+<html>
+<head>
+    <title>News Context Checker</title>
+    <meta charset="UTF-8">
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); margin: 0; padding: 20px; min-height: 100vh; }
+        .container { max-width: 1000px; margin: 0 auto; }
+        .header { background: white; padding: 30px; border-radius: 15px; margin-bottom: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.2); }
+        h1 { color: #333; margin: 0 0 10px 0; }
+        .subtitle { color: #666; margin-bottom: 15px; }
+        .disclaimer { background: #fff3cd; border-left: 4px solid #ffc107; padding: 12px; border-radius: 5px; font-size: 0.9em; }
+        .controls { background: white; padding: 20px; border-radius: 10px; margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; }
+        button { background: #667eea; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; font-size: 1em; }
+        button:hover { background: #5568d3; }
+        .headline { background: white; padding: 20px; border-radius: 10px; margin-bottom: 15px; box-shadow: 0 5px 15px rgba(0,0,0,0.1); border-left: 4px solid #ddd; }
+        .headline.high-risk { border-left-color: #dc3545; }
+        .headline.medium-risk { border-left-color: #ffc107; }
+        .headline.low-risk { border-left-color: #28a745; }
+        .headline-title { font-size: 1.2em; font-weight: 600; margin-bottom: 8px; }
+        .headline-title a { color: #333; text-decoration: none; }
+        .headline-title a:hover { color: #667eea; }
+        .meta { color: #666; font-size: 0.9em; margin-bottom: 10px; }
+        .badge { display: inline-block; padding: 3px 10px; border-radius: 15px; font-size: 0.8em; margin-right: 10px; }
+        .badge-high { background: #fee; color: #c33; }
+        .badge-medium { background: #ffeaa7; color: #856404; }
+        .badge-low { background: #d4edda; color: #155724; }
+        .claims { background: #f8f9fa; padding: 15px; border-radius: 8px; margin-top: 10px; }
+        .claim { margin-bottom: 10px; padding: 10px; background: white; border-radius: 5px; }
+        .claim-type { background: #667eea; color: white; padding: 2px 8px; border-radius: 10px; font-size: 0.75em; }
+        .status { display: inline-block; padding: 3px 10px; border-radius: 15px; font-size: 0.8em; margin-left: 10px; }
+        .status-disputed { background: #f8d7da; color: #721c24; }
+        .status-verified { background: #d4edda; color: #155724; }
+        .status-context { background: #fff3cd; color: #856404; }
+        .loading { text-align: center; color: white; padding: 40px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>📰 News Context Checker</h1>
+            <p class="subtitle">Analyzing Fox News headlines for verifiable claims</p>
+            <div class="disclaimer">
+                <strong>⚠️ Disclaimer:</strong> This tool identifies potentially verifiable claims and provides context. 
+                It does not definitively label statements as "true" or "false."
+            </div>
+        </div>
+        <div class="controls">
+            <button onclick="loadData()">🔄 Load Latest Headlines</button>
+            <span id="status"></span>
+        </div>
+        <div id="content">
+            <div class="loading">Click "Load Latest Headlines" to begin analysis...</div>
+        </div>
+    </div>
+    <script>
+        async function loadData() {
+            document.getElementById('status').textContent = 'Loading...';
+            document.getElementById('content').innerHTML = '<div class="loading">Analyzing headlines...</div>';
+            try {
+                const response = await fetch('/api/analyze');
+                const data = await response.json();
+                displayData(data);
+                document.getElementById('status').textContent = 'Updated: ' + new Date().toLocaleTimeString();
+            } catch (error) {
+                document.getElementById('content').innerHTML = '<div class="loading">Error loading data. Please try again.</div>';
+                document.getElementById('status').textContent = 'Error';
+            }
+        }
+        function displayData(data) {
+            const html = data.headlines.map(h => {
+                const riskClass = h.risk_level + '-risk';
+                const badgeClass = 'badge-' + h.risk_level;
+                let claimsHtml = '';
+                if (h.claims && h.claims.length > 0) {
+                    claimsHtml = '<div class="claims"><strong>Detected Claims:</strong>' + 
+                        h.claims.map(c => `
+                            <div class="claim">
+                                <span class="claim-type">${c.type}</span>
+                                <span class="status status-${c.status}">${c.status}</span>
+                                <div>${c.text}</div>
+                                ${c.explanation ? `<div style="margin-top:5px;font-size:0.9em;color:#666;">${c.explanation}</div>` : ''}
+                            </div>
+                        `).join('') + '</div>';
+                }
+                return `
+                    <div class="headline ${riskClass}">
+                        <div class="headline-title">
+                            <a href="${h.link}" target="_blank">${h.title}</a>
+                        </div>
+                        <div class="meta">
+                            <span class="badge ${badgeClass}">${h.risk_level.toUpperCase()}</span>
+                            <span>${h.category} • ${new Date(h.published).toLocaleString()}</span>
+                        </div>
+                        ${claimsHtml}
+                    </div>
+                `;
+            }).join('');
+            document.getElementById('content').innerHTML = html;
+        }
+        loadData();
+    </script>
+</body>
+</html>
+'''
+
+class SimpleNewsAnalyzer:
+    def __init__(self):
+        self.rss_urls = [
+            'https://moxie.foxnews.com/google-publisher/latest.xml',
+            'https://moxie.foxnews.com/google-publisher/politics.xml',
+        ]
+        self.patterns = {
+            'statistical': [r'\b(\d+(?:\.\d+)?)%', r'\b(\d+) percent', r'\b(million|billion|trillion)'],
+            'quotation': [r'\b(said|says|claimed|stated|announced|argued)\b'],
+            'causal': [r'\b(because|caused by|led to|resulted in|due to)\b'],
+            'controversial': [r'\b(scandal|controversy|alleged|accused|investigation|corrupt|rigged|fraud)\b']
+        }
+    
+    def fetch_headlines(self):
+        headlines = []
+        for url in self.rss_urls:
+            try:
+                feed = feedparser.parse(url)
+                for entry in feed.entries[:10]:
+                    headlines.append({
+                        'title': html.unescape(entry.get('title', '')),
+                        'link': entry.get('link', ''),
+                        'published': entry.get('published', ''),
+                        'summary': html.unescape(entry.get('summary', '')),
+                        'category': url.split('/')[-1].replace('.xml', '')
+                    })
+            except Exception as e:
+                print(f"Error: {e}")
+        return headlines
+    
+    def analyze_claims(self, text):
+        claims = []
+        for claim_type, patterns in self.patterns.items():
+            for pattern in patterns:
+                matches = re.finditer(pattern, text, re.IGNORECASE)
+                for match in matches:
+                    claim_text = match.group(0)
+                    if len(claim_text) > 3:
+                        status = 'disputed' if claim_type == 'controversial' else 'context'
+                        expl = 'Cross-check with primary sources' if claim_type == 'statistical' else 'Verify against original reporting'
+                        claims.append({
+                            'text': claim_text,
+                            'type': claim_type,
+                            'status': status,
+                            'explanation': expl
+                        })
+        seen = set()
+        unique = []
+        for c in claims:
+            if c['text'].lower() not in seen:
+                seen.add(c['text'].lower())
+                unique.append(c)
+        return unique
+    
+    def calculate_risk(self, claims):
+        if not claims:
+            return 'low'
+        if any(c['type'] == 'controversial' for c in claims):
+            return 'high'
+        if any(c['type'] == 'statistical' for c in claims):
+            return 'medium'
+        return 'low'
+    
+    def analyze_all(self):
+        headlines = self.fetch_headlines()
+        results = []
+        for h in headlines:
+            claims = self.analyze_claims(h['title'] + ' ' + h['summary'])
+            results.append({
+                'title': h['title'],
+                'link': h['link'],
+                'published': h['published'],
+                'category': h['category'],
+                'risk_level': self.calculate_risk(claims),
+                'claims': claims
+            })
+        return {
+            'headlines': results,
+            'timestamp': datetime.now().isoformat(),
+            'total': len(results)
+        }
+
+analyzer = SimpleNewsAnalyzer()
+
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+@app.route('/api/analyze')
+def analyze():
+    try:
+        return jsonify(analyzer.analyze_all())
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=10000)
